@@ -576,11 +576,157 @@ router.post('/payments/:reference/recheck', async (req, res) => {
   const before = f.status;
   const r = await settleFunding(f.reference);
   logEvent({ category: 'admin', action: 'payment.recheck', message: `Re-checked payment ${f.reference}: ${r.state}`, actor: actorOf(req), user: { id: f.userId }, meta: { before, after: r.state } });
+  const gw = f.gateway === 'asbify' ? 'Asbify' : 'Flutterwave';
   const message =
-    r.state === 'success' ? (before === 'success' ? 'Flutterwave confirms this payment, and it was already credited.' : 'Flutterwave confirms the payment. The customer has now been credited.')
-    : r.state === 'pending' ? 'Flutterwave has no completed payment for this reference yet.'
-    : 'Flutterwave says this payment did not succeed (or the amount did not match).';
+    r.state === 'success' ? (before === 'success' ? `${gw} confirms this payment, and it was already credited.` : `${gw} confirms the payment. The customer has now been credited.`)
+    : r.state === 'pending' ? `${gw} has no completed payment for this reference yet.`
+    : `${gw} says this payment did not succeed${f.gateway === 'asbify' ? ' (or it expired)' : ' (or the amount did not match)'}.`;
   res.json({ state: r.state, message });
+});
+
+// ============================================================ Asbify payments ====
+// Asbify has no API that lists your transactions, so this page shows everything Asbify has told
+// (or can tell) this server: every payment notice it sent to the webhook, every bank transfer
+// checkout with its live status from Asbify, and whether each one reached a customer's wallet.
+const AsbifyNotice = require('../models/AsbifyNotice');
+const asbifyApi = require('../services/asbify');
+const { creditReservedDeposit } = require('../services/funding');
+const checkoutStatusCache = new Map(); // reference -> { at, status }
+
+async function liveCheckoutStatus(f, fresh) {
+  if (f.status === 'success') return 'paid';
+  const c = checkoutStatusCache.get(f.reference);
+  if (!fresh && c && Date.now() - c.at < 60 * 1000) return c.status;
+  const r = await asbifyApi.verifyCheckout(f.reference, f.amount).catch(() => ({ state: 'pending', raw: null }));
+  const status = String(r.raw?.status || (r.state === 'success' ? 'paid' : r.state === 'failed' ? 'expired' : 'pending')).toLowerCase();
+  checkoutStatusCache.set(f.reference, { at: Date.now(), status });
+  return status;
+}
+
+async function loadAsbifyRows(req) {
+  const range = flwRange(req);
+  if (range.error) return { error: range.error };
+  const from = new Date(`${range.from}T00:00:00+01:00`);
+  const to = new Date(`${range.to}T23:59:59.999+01:00`);
+  const fresh = req.query.refresh === '1';
+
+  const [deposits, ignored, checkouts, noticeCounts] = await Promise.all([
+    Funding.find({ gateway: 'reserved', createdAt: { $gte: from, $lte: to } }).sort({ createdAt: -1 }).limit(2000),
+    AsbifyNotice.find({ result: { $in: ['ignored', 'error', 'resolved'] }, type: { $ne: 'CHECKOUT_TRANSACTION' }, receivedAt: { $gte: from, $lte: to } }).sort({ receivedAt: -1 }).limit(500),
+    Funding.find({ gateway: 'asbify', createdAt: { $gte: from, $lte: to } }).sort({ createdAt: -1 }).limit(2000),
+    Promise.all(['credited', 'duplicate', 'ignored', 'checkout', 'rejected', 'error'].map(async (r) => [r, await AsbifyNotice.countDocuments({ result: r, receivedAt: { $gte: from, $lte: to } })]))
+  ]);
+
+  // Live status from Asbify for checkouts that are not credited yet (at most 40 per load).
+  let looked = 0;
+  const checkoutRows = [];
+  for (const f of checkouts) {
+    let status = f.status === 'success' ? 'paid' : null;
+    if (!status && looked < 40 && asbifyApi.isLive()) { looked += 1; status = await liveCheckoutStatus(f, fresh); }
+    if (!status) status = f.status === 'failed' ? 'expired' : 'unknown';
+    checkoutRows.push({
+      kind: 'checkout', id: f.reference, at: f.createdAt, userId: f.userId, amount: Number(f.amount), received: Number(f.amount), fee: 0,
+      bank: 'Checkout', asbifyStatus: status, reference: f.reference, asbifyRef: '',
+      website: f.status === 'success' ? 'credited' : status === 'paid' ? 'not-credited' : status === 'expired' || f.status === 'failed' ? 'failed' : 'waiting',
+      forOrder: f.order ? f.order.description : null
+    });
+  }
+
+  const BANKS = asbifyApi.BANK_NAMES;
+  const depositRows = deposits.map((f) => ({
+    kind: 'deposit', id: f.reference, at: f.createdAt, userId: f.userId, amount: Number(f.amountCredited ?? f.amount), received: Number(f.amount), fee: Number(f.meta?.fee || 0),
+    bank: BANKS[f.meta?.bank] || f.meta?.bank || 'Bank', accountNumber: f.meta?.accountNumber || '', payer: f.meta?.payer || '',
+    asbifyStatus: 'received', reference: f.meta?.txRef || f.reference.replace(/^ASBR-/, ''), asbifyRef: f.meta?.asbifyRef || '',
+    website: 'credited', recordedBy: f.meta?.source === 'admin' ? f.meta?.recordedBy?.email || 'an admin' : null
+  }));
+  const ignoredRows = ignored.map((n) => ({
+    kind: 'deposit', id: n.id, noticeId: n.id, at: n.receivedAt, userId: n.userId, amount: Number(n.amount || 0), received: Number(n.amount || 0), fee: 0,
+    bank: 'Unmatched', accountNumber: n.accountNumber || '', payer: n.payer || '', asbifyStatus: 'received', reference: n.reference || '', asbifyRef: '',
+    website: n.result === 'resolved' ? 'resolved' : 'not-credited', reason: n.reason || '', resolvedBy: n.resolvedBy?.email || null
+  }));
+
+  let rows = [...depositRows, ...ignoredRows, ...checkoutRows];
+  const users = await User.find({ id: { $in: [...new Set(rows.map((r) => r.userId).filter(Boolean))] } });
+  const byId = Object.fromEntries(users.map((u) => [u.id, u]));
+  rows.forEach((r) => { const u = byId[r.userId]; r.customerName = u?.fullName || ''; r.customerEmail = u?.email || ''; });
+
+  const all = rows;
+  if (req.query.kind === 'deposit' || req.query.kind === 'checkout') rows = rows.filter((r) => r.kind === req.query.kind);
+  if (['credited', 'not-credited', 'waiting', 'failed'].includes(req.query.status)) rows = rows.filter((r) => r.website === req.query.status);
+  const q = String(req.query.q || '').trim().toLowerCase();
+  if (q) rows = rows.filter((r) => [r.reference, r.asbifyRef, r.customerName, r.customerEmail, r.accountNumber, r.payer, String(r.received)].some((v) => String(v || '').toLowerCase().includes(q)));
+  rows.sort((a, b) => new Date(b.at) - new Date(a.at));
+
+  const sum = (list, f) => round2(list.reduce((t, r) => t + r[f], 0));
+  const dep = all.filter((r) => r.kind === 'deposit' && r.website === 'credited');
+  const paid = all.filter((r) => r.kind === 'checkout' && r.asbifyStatus === 'paid');
+  const nc = all.filter((r) => r.website === 'not-credited');
+  const waiting = all.filter((r) => r.website === 'waiting');
+  const byBank = {};
+  [...dep, ...paid].forEach((r) => { byBank[r.bank] = byBank[r.bank] || { bank: r.bank, count: 0, sum: 0 }; byBank[r.bank].count += 1; byBank[r.bank].sum = round2(byBank[r.bank].sum + r.received); });
+  return {
+    rows, range, looked,
+    stats: {
+      received: { count: dep.length + paid.length, sum: round2(sum(dep, 'received') + sum(paid, 'received')) },
+      deposits: { count: dep.length, sum: sum(dep, 'received'), fees: sum(dep, 'fee') },
+      checkouts: { count: paid.length, sum: sum(paid, 'received') },
+      notCredited: { count: nc.length, sum: sum(nc, 'received') },
+      waiting: { count: waiting.length, sum: sum(waiting, 'amount') },
+      byBank: Object.values(byBank).sort((a, b) => b.sum - a.sum),
+      notices: Object.fromEntries(noticeCounts)
+    }
+  };
+}
+
+router.get('/asbify/transactions', async (req, res) => {
+  const r = await loadAsbifyRows(req);
+  if (r.error) return res.status(400).json({ error: r.error });
+  const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 25, 1), 100);
+  const pages = Math.max(1, Math.ceil(r.rows.length / limit));
+  const page = Math.min(Math.max(parseInt(req.query.page, 10) || 1, 1), pages);
+  res.json({
+    transactions: r.rows.slice((page - 1) * limit, page * limit), total: r.rows.length, page, pages, range: r.range, stats: r.stats,
+    live: asbifyApi.isLive(), configured: asbifyApi.configured(), checkedLive: r.looked, fetchedAt: new Date()
+  });
+});
+
+router.get('/asbify/transactions.csv', async (req, res) => {
+  const r = await loadAsbifyRows(req);
+  if (r.error) return res.status(400).json({ error: r.error });
+  const cell = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  const lines = [['Date', 'Kind', 'Bank', 'Account', 'Customer', 'Email', 'Payer', 'Received', 'Fee', 'Credited amount', 'Asbify status', 'On website', 'Reference', 'Asbify ref', 'Note'].map(cell).join(',')]
+    .concat(r.rows.map((t) => [new Date(t.at).toISOString(), t.kind, t.bank, t.accountNumber, t.customerName, t.customerEmail, t.payer, t.received, t.fee, t.website === 'credited' ? t.amount : '', t.asbifyStatus, t.website, t.reference, t.asbifyRef, t.reason || t.forOrder || ''].map(cell).join(',')));
+  res.setHeader('Content-Type', 'text/csv');
+  res.setHeader('Content-Disposition', `attachment; filename="asbify-${r.range.from}-to-${r.range.to}.csv"`);
+  res.send(lines.join('\n'));
+});
+
+// Credit a transfer into a customer's permanent account that Asbify received but whose notice
+// never arrived (or was not matched). Uses the same reference as the webhook, so if Asbify later
+// sends the notice, it is not credited twice.
+router.post('/asbify/deposits/record', async (req, res) => {
+  const accountNumber = String(req.body.accountNumber || '').replace(/\s/g, '');
+  const reference = String(req.body.reference || '').trim();
+  const amount = round2(Number(String(req.body.amount || '').replace(/,/g, '')));
+  if (!/^\d{10}$/.test(accountNumber)) return res.status(400).json({ error: 'Enter the 10-digit account number the customer paid into.' });
+  if (reference.length < 4) return res.status(400).json({ error: "Enter Asbify's transaction reference (from the Asbify dashboard)." });
+  if (!(amount > 0 && amount <= 5000000)) return res.status(400).json({ error: 'Enter the amount Asbify received.' });
+
+  const owner = await User.findOne({ 'reservedAccounts.accountNumber': accountNumber });
+  const acct = owner?.reservedAccounts.find((a) => a.accountNumber === accountNumber);
+  if (!acct) return res.status(404).json({ error: 'No customer has that permanent account number.' });
+
+  const r = await creditReservedDeposit(
+    { reference, merchant_reference: acct.reference, amount, account: { account_number: accountNumber }, payer: { first_name: String(req.body.payer || '').trim().slice(0, 80) } },
+    { source: 'admin', actor: actorOf(req) }
+  );
+  if (req.body.noticeId && (r.state === 'credited' || r.state === 'duplicate')) {
+    await AsbifyNotice.updateOne({ id: String(req.body.noticeId) }, { $set: { result: 'resolved', userId: owner.id, fundingRef: r.reference, resolvedBy: actorOf(req) } });
+  }
+  logEvent({ category: 'admin', level: 'warn', action: 'asbify.record', message: `Recorded Asbify transfer ${reference} (${money(amount)}) to ${accountNumber}: ${r.state}`, actor: actorOf(req), user: { id: owner.id, email: owner.email } });
+  if (r.state === 'credited') return res.json({ state: 'credited', message: `${money(r.credit)} added to ${owner.fullName || owner.email}'s wallet.` });
+  if (r.state === 'duplicate') return res.status(409).json({ state: 'duplicate', error: 'This Asbify transfer was already credited, so nothing was added.' });
+  return res.status(400).json({ state: r.state, error: `Not credited: ${r.reason}.` });
 });
 
 // ============================================================ Airtime-to-cash setup ====

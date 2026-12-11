@@ -117,7 +117,7 @@ async function settleFunding(reference) {
 
 // A transfer into a customer's permanent Asbify account (from the webhook).
 // Credited once per Asbify transaction reference. Returns { state, reason? }.
-async function creditReservedDeposit(data) {
+async function creditReservedDeposit(data, { source = 'webhook', actor = null } = {}) {
   const { getSettings, reservedFee } = require('../models/Settings');
   const { round2 } = require('../utils/helpers');
 
@@ -125,12 +125,12 @@ async function creditReservedDeposit(data) {
   const amount = round2(Number(String(data.amount ?? '').replace(/,/g, '')));
   const accountRef = String(data.merchant_reference || '').trim();
   const accountNumber = String(data.account?.account_number || '').trim();
-  if (!txRef || !Number.isFinite(amount) || amount <= 0) return { state: 'ignored', reason: 'missing reference or amount' };
+  if (!txRef || !Number.isFinite(amount) || amount <= 0) return { state: 'ignored', reason: 'the notice has no reference or amount' };
 
   // The account must be one we created, and the reference and account number must agree.
   const user = await User.findOne(accountRef ? { 'reservedAccounts.reference': accountRef } : { 'reservedAccounts.accountNumber': accountNumber });
   const account = user && user.reservedAccounts.find((a) => (accountRef ? a.reference === accountRef : a.accountNumber === accountNumber));
-  if (!account || (accountNumber && account.accountNumber !== accountNumber)) return { state: 'ignored', reason: 'unknown account' };
+  if (!account || (accountNumber && account.accountNumber !== accountNumber)) return { state: 'ignored', reason: accountRef || accountNumber ? `no customer has this account (${accountRef || accountNumber})` : 'no account number in the notice' };
 
   const fee = reservedFee(await getSettings());
   let charge = round2((amount * fee.percent) / 100 + fee.flat);
@@ -150,11 +150,11 @@ async function creditReservedDeposit(data) {
   if (existing) {
     const em = existing.meta || {};
     const sameTransfer = Number(existing.amount) === amount && (!asbRef || !em.asbifyRef || em.asbifyRef === asbRef) && (!at || !em.createdAt || em.createdAt === at);
-    if (sameTransfer) return { state: 'duplicate', reference };
+    if (sameTransfer) return { state: 'duplicate', reference, userId: user.id };
     reference = `ASBR-${txRef}-${(asbRef || at || String(amount)).replace(/[^\w-]/g, '').slice(0, 40)}`;
   }
   try {
-    await Funding.create({ id: uuidv4(), userId: user.id, reference, amount, amountCredited: credit, status: 'success', gateway: 'reserved', meta });
+    await Funding.create({ id: uuidv4(), userId: user.id, reference, amount, amountCredited: credit, status: 'success', gateway: 'reserved', meta: { ...meta, source, recordedBy: actor } });
   } catch (err) {
     if (err.code === 11000) return { state: 'duplicate', reference };
     throw err;
@@ -169,11 +169,11 @@ async function creditReservedDeposit(data) {
     amount: credit,
     status: 'success',
     reference,
-    meta: { via: 'reserved', received: amount, fee: charge }
+    meta: { via: 'reserved', received: amount, fee: charge, source }
   });
   logEvent({ category: 'payment', action: 'reserved.deposit', message: `₦${amount} received in ${account.bankName} ${account.accountNumber}; credited ₦${credit}`, user: { id: user.id, email: user.email }, meta: { reference, payer } });
   if (credited) notifyPayment(credited, { state: 'success', amount: credit, reference, balance: credited.walletBalance });
-  return { state: 'credited', credit, reference, email: user.email };
+  return { state: 'credited', credit, reference, email: user.email, userId: user.id };
 }
 
 // Rechecks online payments that are still pending, in case the customer closed the payment
