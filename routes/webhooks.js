@@ -6,7 +6,8 @@ const crypto = require('crypto');
 const Transaction = require('../models/Transaction');
 const Withdrawal = require('../models/Withdrawal');
 const User = require('../models/User');
-const { settleFunding } = require('../services/funding');
+const { settleFunding, creditReservedDeposit } = require('../services/funding');
+const asbify = require('../services/asbify');
 const { logEvent } = require('../utils/log');
 const { notifyWithdrawal, alertAdmin } = require('../services/notify');
 
@@ -59,6 +60,39 @@ router.post('/flutterwave', async (req, res) => {
     }
   } catch (err) {
     console.error('Flutterwave webhook error:', err.message);
+  }
+});
+
+// ---- Asbify: set this URL as the webhook in the Asbify dashboard: <API_PUBLIC_URL>/api/webhooks/asbify ----
+// Permanent accounts also send it automatically (we give it when creating each account).
+router.post('/asbify', async (req, res) => {
+  if (!asbify.validWebhook(req.headers)) {
+    logEvent({ category: 'payment', level: 'error', action: 'webhook.rejected', message: 'Asbify webhook rejected: x-wiaxy-signature missing or not the MD5 of ASBIFY_SECRET_KEY', req });
+    alertAdmin({ key: 'asbify-webhook-rejected', level: 'critical', title: 'An Asbify webhook was rejected', message: 'Someone called your Asbify webhook with a wrong or missing signature. If you just changed your Asbify secret key, update ASBIFY_SECRET_KEY on the server. Otherwise this could be someone probing your site.', rows: [['IP address', String(req.ip || '')]], throttleMs: 60 * 60 * 1000 });
+    return res.status(401).json({ status: false });
+  }
+  res.status(200).json({ status: true });
+
+  try {
+    const event = String(req.body?.event || '').toUpperCase();
+    const data = req.body?.data || {};
+    const type = String(data.type || '').toUpperCase();
+    if (!/^PAYMENT_NOTIF(IF)?ICATION$/.test(event)) return; // the docs spell it both ways (NOTIFICATION / NOTIFIFICATION)
+
+    if (type === 'CHECKOUT_TRANSACTION' && data.merchant_reference) {
+      logEvent({ category: 'payment', action: 'webhook.checkout', message: `Asbify webhook: checkout ${data.merchant_reference}`, meta: { amount: data.amount } });
+      await settleFunding(String(data.merchant_reference)); // re-checks with Asbify before crediting
+      return;
+    }
+    if (type === 'RESERVED_ACCOUNT_TRANSACTION') {
+      const r = await creditReservedDeposit(data);
+      if (r.state === 'ignored') {
+        logEvent({ category: 'payment', level: 'error', action: 'reserved.ignored', message: `Asbify deposit not credited: ${r.reason}`, meta: { reference: data.reference, merchant_reference: data.merchant_reference, account: data.account?.account_number, amount: data.amount } });
+        alertAdmin({ key: `reserved-ignored-${data.reference}`, level: 'warning', title: 'A bank transfer could not be matched to a customer', message: `Asbify reported a deposit we could not match (${r.reason}). Check it in your Asbify dashboard and credit the customer by hand if it is genuine.`, rows: [['Amount', String(data.amount)], ['Account', String(data.account?.account_number || '')], ['Asbify reference', String(data.reference || '')]] });
+      }
+    }
+  } catch (err) {
+    console.error('Asbify webhook error:', err.message);
   }
 });
 

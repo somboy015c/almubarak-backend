@@ -6,7 +6,8 @@ const Withdrawal = require('../models/Withdrawal');
 const AirtimeToCash = require('../models/AirtimeToCash');
 const Log = require('../models/Log');
 const { getOrCreatePricing, Pricing } = require('../models/Pricing');
-const { Settings, getSettings, clearSettingsCache, SERVICES } = require('../models/Settings');
+const { Settings, getSettings, clearSettingsCache, SERVICES, PAYMENT_METHODS, RESERVED_BANKS, paymentMethods, reservedBanks, manualFunding, reservedFee } = require('../models/Settings');
+const { notifyPayment } = require('../services/notify');
 const { requireAuth, requireAdmin } = require('../middleware/auth');
 const { publicUser, round2, applyMarkup } = require('../utils/helpers');
 const { logEvent } = require('../utils/log');
@@ -27,7 +28,7 @@ const NETWORKS = ['mtn', 'glo', 'airtel', '9mobile'];
 const CABLES = ['dstv', 'gotv', 'startimes'];
 const SERVICE_LABELS = {
   airtime: 'Airtime', data: 'Data', electricity: 'Electricity', cable: 'Cable TV', exam: 'Exam PINs',
-  funding: 'Wallet funding / pay with Flutterwave', transfer: 'Wallet transfers', withdrawal: 'Withdrawals (paid manually)',
+  funding: 'Wallet funding and online payments (every method)', transfer: 'Wallet transfers', withdrawal: 'Withdrawals (paid manually)',
   'airtime-to-cash': 'Airtime to cash (manual review)', 'airtime-to-cash-auto': 'Airtime to cash: automatic verification'
 };
 
@@ -724,6 +725,156 @@ router.put('/site', async (req, res) => {
     alertAdmin({ level: 'warning', title: `Maintenance mode turned ${set.maintenance ? 'ON' : 'OFF'}`, message: set.maintenance ? 'Customers cannot buy or pay until you turn it off again.' : 'Customers can buy and pay again.', rows: [['Changed by', req.user.email]] });
   }
   res.json({ message: 'Saved.' });
+});
+
+// ============================================================ Payment methods ======
+const cleanText = (v, max) => String(v ?? '').trim().slice(0, max);
+
+router.get('/payment-settings', async (req, res) => {
+  const s = await getSettings(true);
+  const apiUrl = String(process.env.API_PUBLIC_URL || '').replace(/\/+$/, '');
+  const [withAccounts, pendingManual] = await Promise.all([
+    User.countDocuments({ 'reservedAccounts.0': { $exists: true } }),
+    Funding.countDocuments({ gateway: 'manual', status: 'pending' })
+  ]);
+  res.json({
+    methods: paymentMethods(s),
+    reservedBanks: reservedBanks(s),
+    bankNames: RESERVED_BANKS,
+    reservedFee: reservedFee(s),
+    manual: manualFunding(s),
+    setup: {
+      live: process.env.PROVIDER_MODE === 'live',
+      asbifySecret: !!process.env.ASBIFY_SECRET_KEY,
+      asbifyPublic: !!process.env.ASBIFY_PUBLIC_KEY,
+      flutterwave: !!process.env.FLW_SECRET_KEY,
+      apiPublicUrl: !!apiUrl,
+      asbifyWebhook: apiUrl ? `${apiUrl}/api/webhooks/asbify` : null
+    },
+    withAccounts,
+    pendingManual,
+    fundingOn: !s.disabledServices.includes('funding')
+  });
+});
+
+router.put('/payment-settings', async (req, res) => {
+  const s = await getSettings(true);
+  const set = {};
+  if (req.body.methods) {
+    const cur = paymentMethods(s);
+    for (const k of PAYMENT_METHODS) if (req.body.methods[k] !== undefined) cur[k] = !!req.body.methods[k];
+    set.paymentMethods = cur;
+  }
+  if (req.body.reservedBanks) {
+    const cur = reservedBanks(s);
+    for (const k of Object.keys(RESERVED_BANKS)) if (req.body.reservedBanks[k] !== undefined) cur[k] = !!req.body.reservedBanks[k];
+    set.reservedBanks = cur;
+  }
+  if (req.body.reservedFee) {
+    const f = req.body.reservedFee;
+    const percent = Number(f.percent) || 0;
+    const flat = Number(f.flat) || 0;
+    const cap = Number(f.cap) || 0;
+    if (percent < 0 || percent > 10 || flat < 0 || flat > 1000 || cap < 0 || cap > 5000) {
+      return res.status(400).json({ error: 'Fee must be 0 to 10%, a flat fee of ₦0 to ₦1,000 and a cap of ₦0 to ₦5,000.' });
+    }
+    set.reservedFee = { percent, flat, cap };
+  }
+  if (req.body.manual) {
+    const m = req.body.manual;
+    const cur = manualFunding(s);
+    if (m.instructions !== undefined) cur.instructions = cleanText(m.instructions, 500);
+    if (m.feeNote !== undefined) cur.feeNote = cleanText(m.feeNote, 300);
+    if (m.whatsapp !== undefined) {
+      const wa = String(m.whatsapp).replace(/[^\d]/g, '');
+      if (wa && !/^\d{10,15}$/.test(wa)) return res.status(400).json({ error: 'Enter the WhatsApp number with the country code, e.g. 2348012345678.' });
+      cur.whatsapp = wa;
+    }
+    if (m.minAmount !== undefined) {
+      const min = Number(m.minAmount);
+      if (!(min >= 100 && min <= 1000000)) return res.status(400).json({ error: 'The minimum amount must be between ₦100 and ₦1,000,000.' });
+      cur.minAmount = min;
+    }
+    if (Array.isArray(m.accounts)) {
+      if (m.accounts.length > 10) return res.status(400).json({ error: 'You can add up to 10 bank accounts.' });
+      const accounts = [];
+      for (const a of m.accounts) {
+        const acc = { id: /^[\w-]{4,40}$/.test(String(a.id || '')) ? String(a.id) : uuidv4().slice(0, 8), bankName: cleanText(a.bankName, 60), accountName: cleanText(a.accountName, 100), accountNumber: String(a.accountNumber || '').replace(/\s/g, ''), on: a.on !== false };
+        if (!acc.bankName || !acc.accountName || !/^\d{10}$/.test(acc.accountNumber)) {
+          return res.status(400).json({ error: 'Every bank account needs a bank name, an account name and a 10-digit account number.' });
+        }
+        accounts.push(acc);
+      }
+      cur.accounts = accounts;
+    }
+    set.manualFunding = cur;
+  }
+  await Settings.updateOne({ _id: 'site' }, { $set: set });
+  clearSettingsCache();
+  logEvent({ category: 'admin', level: 'warn', action: 'payments.update', message: 'Payment method settings changed', actor: actorOf(req), meta: set });
+  if (set.manualFunding?.accounts || set.paymentMethods) {
+    alertAdmin({ level: 'warning', title: 'Payment settings changed', message: `${req.user.email} changed the payment methods or the manual funding bank accounts. If this was not you, check the admin panel now.`, rows: [['Methods on', Object.entries(paymentMethods({ paymentMethods: set.paymentMethods || paymentMethods(s) })).filter(([, v]) => v).map(([k]) => k).join(', ') || 'none']] });
+  }
+  res.json({ message: 'Saved.' });
+});
+
+// ---- Manual funding notices ----
+const noticeRow = (f, u) => ({
+  reference: f.reference, amount: f.amount, amountCredited: f.amountCredited, status: f.status, senderName: f.senderName,
+  toAccount: f.toAccount, adminNote: f.adminNote, createdAt: f.createdAt, reviewedAt: f.reviewedAt, reviewedBy: f.reviewedBy,
+  userName: u?.fullName || '', userEmail: u?.email || '', userPhone: u?.phone || ''
+});
+
+router.get('/manual-funding', async (req, res) => {
+  const q = { gateway: 'manual' };
+  if (['pending', 'success', 'failed'].includes(req.query.status)) q.status = req.query.status;
+  const list = await Funding.find(q).sort({ status: -1, createdAt: -1 }).limit(200);
+  const users = await User.find({ id: { $in: [...new Set(list.map((f) => f.userId))] } });
+  const byId = Object.fromEntries(users.map((u) => [u.id, u]));
+  // Pending first, newest first.
+  list.sort((a, b) => (a.status === 'pending') === (b.status === 'pending') ? b.createdAt - a.createdAt : a.status === 'pending' ? -1 : 1);
+  res.json({ notices: list.map((f) => noticeRow(f, byId[f.userId])) });
+});
+
+router.post('/manual-funding/:reference/approve', async (req, res) => {
+  const f = await Funding.findOne({ reference: req.params.reference, gateway: 'manual' });
+  if (!f) return res.status(404).json({ error: 'Notice not found.' });
+  const amount = req.body.amount === undefined || req.body.amount === '' ? Number(f.amount) : round2(Number(req.body.amount));
+  if (!(amount > 0 && amount <= 1000000)) return res.status(400).json({ error: 'Enter the amount you received (more than ₦0).' });
+  const note = cleanText(req.body.note, 300);
+
+  // Only one admin can approve a notice, once.
+  const claimed = await Funding.findOneAndUpdate(
+    { reference: f.reference, gateway: 'manual', status: 'pending' },
+    { status: 'success', amountCredited: amount, adminNote: note, reviewedBy: actorOf(req), reviewedAt: new Date() },
+    { new: true }
+  );
+  if (!claimed) return res.status(409).json({ error: 'This notice has already been handled.' });
+
+  const owner = await User.findOneAndUpdate({ id: claimed.userId }, { $inc: { walletBalance: amount } }, { new: true });
+  await Transaction.create({
+    id: uuidv4(), userId: claimed.userId, type: 'wallet-funding',
+    description: `Manual bank transfer to ${claimed.toAccount?.bankName || 'our account'}`,
+    amount, status: 'success', reference: claimed.reference, meta: { via: 'manual', approvedBy: req.user.email, note }
+  });
+  logEvent({ category: 'admin', level: 'warn', action: 'manual.approve', message: `Approved manual funding ${claimed.reference}: credited ${money(amount)} to ${owner?.email}`, actor: actorOf(req), user: { id: claimed.userId, email: owner?.email }, meta: { claimed: claimed.amount, credited: amount } });
+  if (owner) notifyPayment(owner, { state: 'success', amount, reference: claimed.reference, balance: owner.walletBalance });
+  await Notification.create({ id: uuidv4(), userId: claimed.userId, title: 'Wallet funded', message: `Your transfer was confirmed and ${money(amount)} was added to your wallet.${note ? ` Note: ${note}` : ''}` }).catch(() => {});
+  res.json({ message: `${money(amount)} added to ${owner?.fullName || 'the customer'}'s wallet.` });
+});
+
+router.post('/manual-funding/:reference/reject', async (req, res) => {
+  const note = cleanText(req.body.note, 300);
+  if (!note) return res.status(400).json({ error: 'Give a reason. The customer will see it.' });
+  const claimed = await Funding.findOneAndUpdate(
+    { reference: req.params.reference, gateway: 'manual', status: 'pending' },
+    { status: 'failed', adminNote: note, reviewedBy: actorOf(req), reviewedAt: new Date() },
+    { new: true }
+  );
+  if (!claimed) return res.status(409).json({ error: 'This notice has already been handled.' });
+  logEvent({ category: 'admin', level: 'warn', action: 'manual.reject', message: `Rejected manual funding ${claimed.reference}: ${note}`, actor: actorOf(req), user: { id: claimed.userId } });
+  await Notification.create({ id: uuidv4(), userId: claimed.userId, title: 'Funding notice not approved', message: `We could not confirm your transfer of ${money(claimed.amount)}. Reason: ${note}` }).catch(() => {});
+  res.json({ message: 'Notice rejected. The customer has been told why.' });
 });
 
 // ============================================================ Announcements =======

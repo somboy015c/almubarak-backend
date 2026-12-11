@@ -145,6 +145,26 @@ and a red warning below `PROVIDER_LOW_BALANCE_ALERT`). Admins also see it at the
 
 ---
 
+## Part 5a: Asbify (main payment gateway)
+
+Asbify gives customers three ways to pay by bank transfer:
+
+- **Checkout:** at checkout or on Fund wallet, the customer pays into a one-time account shown in a popup.
+- **Permanent accounts:** every customer gets their own Palmpay / Paga / Safe Haven account number. Any transfer into it is added to their wallet automatically (minus the fee you set, if any).
+- Both are confirmed by Asbify's webhook.
+
+1. In the Asbify merchant dashboard, copy your **public key** and **secret key**.
+2. On Render, set `ASBIFY_PUBLIC_KEY`, `ASBIFY_SECRET_KEY` and `API_PUBLIC_URL` (your backend address, e.g. `https://almubarak-backend.onrender.com`). Redeploy.
+3. In Asbify, set the webhook URL to `https://<your backend>/api/webhooks/asbify`. (The admin panel's **Payment methods** page shows the exact URL.) Permanent accounts are also given this URL automatically.
+4. In the admin panel, open **Payment methods** and choose which methods and which banks customers see.
+5. Test: fund ₦100 with the Asbify checkout, then send ₦100 to your own permanent account. Both should appear in your history within a minute.
+
+**Security note:** Asbify's webhook only carries a fixed signature (the MD5 of your secret key), not a signature of each message. Checkout payments are always re-checked with Asbify before anything is credited. Permanent-account deposits cannot be re-checked (Asbify has no lookup for them), so they are only credited when the account number and reference match an account this site created. Never share your secret key, and compare your Asbify dashboard with the admin panel regularly.
+
+## Part 5b: Manual bank funding (optional)
+
+Customers transfer to your own bank account, then press **Send notice**. You check your bank and approve or reject it under **Manual funding** in the admin panel; approving adds the money to their wallet. Add your accounts and the notes customers see under **Payment methods**. It is off until you switch it on.
+
 ## Part 6: Flutterwave (customer payments)
 
 ### 6a. Test mode first

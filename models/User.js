@@ -46,6 +46,21 @@ const userSchema = new mongoose.Schema({
     recipientCode: { type: String, default: null }
   },
 
+  // Permanent Asbify bank accounts for funding the wallet, one per bank (palmpay, paga, safehaven).
+  reservedAccounts: {
+    type: [{
+      _id: false,
+      bank: String,
+      bankName: String,
+      accountNumber: String,
+      accountName: String,
+      reference: String,
+      createdAt: { type: Date, default: Date.now }
+    }],
+    default: []
+  },
+  reservedAccountErrors: { type: mongoose.Schema.Types.Mixed, default: null }, // bank -> { message, at }
+
   // Set when the customer asks for their account to be deleted (Google Play requirement).
   deletionRequestedAt: { type: Date, default: null },
 

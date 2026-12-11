@@ -1,6 +1,6 @@
 const express = require('express');
 const { getOrCreatePricing } = require('../models/Pricing');
-const { getSettings, isServiceOn, SERVICES } = require('../models/Settings');
+const { getSettings, isServiceOn, SERVICES, paymentMethods } = require('../models/Settings');
 const { requireAuth } = require('../middleware/auth');
 const { requireService } = require('../middleware/services');
 const { applyMarkup, round2 } = require('../utils/helpers');
@@ -33,6 +33,8 @@ router.get('/status', requireAuth, async (req, res) => {
     maintenanceMessage: s.maintenanceMessage,
     notice: s.notice,
     services,
+    // Online gateways that may be offered at checkout / on the Fund screen, in order of preference.
+    payments: { ...paymentMethods(s), online: isServiceOn(s, 'funding') ? ['asbify', 'flutterwave'].filter((g) => paymentMethods(s)[g]) : [] },
     networks: Object.fromEntries(NETWORKS.map((n) => [n, !s.disabledNetworks.includes(n)])),
     cables: Object.fromEntries(CABLES.map((c) => [c, !s.disabledCables.includes(c)]))
   });
@@ -129,12 +131,12 @@ router.post('/verify', requireAuth, async (req, res) => {
 
 // ---- Shared: pay from the wallet, or pay this one order with Flutterwave ----
 async function dispatch(req, res, order) {
-  if (req.body.payWith === 'flutterwave') {
+  if (req.body.payWith && req.body.payWith !== 'wallet') {
     const s = await getSettings();
     if (!isServiceOn(s, 'funding')) {
-      return unavailable(res, 'Card and bank payments are currently unavailable. Please pay from your wallet.');
+      return unavailable(res, 'Online payments are currently unavailable. Please pay from your wallet.');
     }
-    const out = await startDirectPayment({ user: req.user, order });
+    const out = await startDirectPayment({ user: req.user, order, gateway: String(req.body.payWith) });
     return res.status(out.status).json(out.body);
   }
   const out = await executePurchase({ userId: req.user.id, ...order });

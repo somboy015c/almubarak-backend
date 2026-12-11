@@ -19,7 +19,7 @@ function publicUser(user) {
     verifyTokenHash, verifyTokenExpires, verifyEmailSentAt,
     otpHash, otpExpires, otpAttempts, otpSentAt,
     resetTokenHash, resetTokenExpires, resetEmailSentAt,
-    quickDevices,
+    quickDevices, reservedAccountErrors,
     ...rest
   } = plain;
   rest.hasPin = !!transactionPin;

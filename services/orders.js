@@ -8,7 +8,6 @@ const User = require('../models/User');
 const Transaction = require('../models/Transaction');
 const Funding = require('../models/Funding');
 const provider = require('./arrifqubundle');
-const flutterwave = require('./flutterwave');
 const { publicUser, round2 } = require('../utils/helpers');
 const { logEvent } = require('../utils/log');
 const { notifyOrder, alertAdmin } = require('./notify');
@@ -147,41 +146,19 @@ async function executePurchase({ userId, kind, price, description, payload, via 
   };
 }
 
-// "Pay with Flutterwave" for one order. The order is stored with the payment and
-// runs automatically once Flutterwave confirms the money (see services/funding.js).
-async function startDirectPayment({ user, order }) {
-  const init = await flutterwave.initializeFunding({
-    email: user.email,
-    amount: order.price,
-    name: user.fullName,
-    phone: user.phone
-  });
-  if (!init.ok) {
-    return { status: 502, body: { error: init.message || 'Could not start payment. Please try again.' } };
-  }
-
-  await Funding.create({
-    id: uuidv4(),
-    userId: user.id,
-    reference: init.reference,
-    amount: order.price,
-    status: 'pending',
-    order,
-    orderStatus: 'queued'
-  });
-
+// Pay for one order with Asbify or Flutterwave instead of the wallet. The order is stored
+// with the payment and runs automatically once the money is confirmed (services/funding.js).
+async function startDirectPayment({ user, order, gateway }) {
+  const out = await require('./payments').startGatewayPayment({ gateway, user, amount: order.price, order });
+  if (out.status !== 200) return out;
   logEvent({
     category: 'payment',
     action: 'payment.started',
     message: `Checkout started for ${order.description}`,
     user: { id: user.id, email: user.email },
-    meta: { reference: init.reference, amount: order.price, kind: order.kind }
+    meta: { reference: out.body.reference, amount: order.price, kind: order.kind, gateway: out.body.gateway }
   });
-
-  return {
-    status: 200,
-    body: { checkout: true, reference: init.reference, authorization_url: init.authorization_url, inline: init.inline || null, mock: !!init.mock }
-  };
+  return { status: 200, body: { checkout: true, ...out.body } };
 }
 
 module.exports = { executePurchase, startDirectPayment };
