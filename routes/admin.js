@@ -5,7 +5,7 @@ const Transaction = require('../models/Transaction');
 const Withdrawal = require('../models/Withdrawal');
 const AirtimeToCash = require('../models/AirtimeToCash');
 const Log = require('../models/Log');
-const { getOrCreatePricing, Pricing } = require('../models/Pricing');
+const { getOrCreatePricing, Pricing, planPrice, planKey, PLAN_KINDS } = require('../models/Pricing');
 const { Settings, getSettings, clearSettingsCache, SERVICES, PAYMENT_METHODS, RESERVED_BANKS, paymentMethods, reservedBanks, manualFunding, reservedFee } = require('../models/Settings');
 const { notifyPayment } = require('../services/notify');
 const { requireAuth, requireAdmin } = require('../middleware/auth');
@@ -626,13 +626,16 @@ router.put('/a2c-setup', async (req, res) => {
 // ============================================================ Price lists (supplier price vs your price) ====
 router.get('/pricing/catalog', async (req, res) => {
   const pricing = await getOrCreatePricing();
-  const mk = (list, pct) => list.map((p) => ({ id: p.variation_code, name: p.name, category: p.category || '', supplierPrice: p.amount, price: applyMarkup(p.amount, pct) }));
+  const mk = (list, kind) => list.map((p) => {
+    const pp = planPrice(pricing, kind, p);
+    return { id: p.variation_code, kind, name: p.name, category: p.category || '', supplierPrice: p.amount, price: pp.price, custom: pp.custom, belowCost: pp.belowCost, setPrice: pp.custom ? pp.price : pp.setPrice ?? null, markupPrice: pp.markupPrice };
+  });
 
   const data = {};
-  for (const n of NETWORKS) data[n] = mk(await provider.getVariations('data', n), pricing.data.markupPercent);
+  for (const n of NETWORKS) data[n] = mk(await provider.getVariations('data', n), 'data');
   const cable = {};
-  for (const c of CABLES) cable[c] = mk(await provider.getVariations('cable', c), pricing.cable.markupPercent);
-  const exam = (await provider.getVariations('exam')).map((p) => ({ id: p.variation_code, name: p.name, category: '', supplierPrice: p.amount, price: round2(p.amount + pricing.exam.flatFee) }));
+  for (const c of CABLES) cable[c] = mk(await provider.getVariations('cable', c), 'cable');
+  const exam = mk(await provider.getVariations('exam'), 'exam');
 
   res.json({
     basis: await provider.priceBasis(),
@@ -642,6 +645,52 @@ router.get('/pricing/catalog', async (req, res) => {
     airtimeExamples: [100, 500, 1000, 5000].map((a) => ({ face: a, price: applyMarkup(a, pricing.airtime.markupPercent) })),
     electricityExamples: [1000, 5000, 10000, 20000].map((a) => ({ face: a, price: applyMarkup(a, pricing.electricity.markupPercent) })),
     data, cable, exam
+  });
+});
+
+// Set or clear your own selling price for single plans.
+// Body: { prices: { 'data:389': 80, 'cable:20': null } }  (null or '' = go back to the markup)
+router.put('/pricing/plans', async (req, res) => {
+  const prices = req.body?.prices;
+  if (!prices || typeof prices !== 'object' || Array.isArray(prices)) return res.status(400).json({ error: 'Nothing to save.' });
+  const entries = Object.entries(prices);
+  if (entries.length > 2000) return res.status(400).json({ error: 'Too many prices at once.' });
+
+  const set = {};
+  const unset = {};
+  for (const [key, value] of entries) {
+    const [kind, ...rest] = String(key).split(':');
+    const code = rest.join(':');
+    if (!PLAN_KINDS.includes(kind) || !code || code.length > 80 || /[.$]/.test(code)) return res.status(400).json({ error: `Unknown plan "${key}".` });
+    if (value === null || value === '') { unset[`planPrices.${planKey(kind, code)}`] = ''; continue; }
+    const n = round2(Number(value));
+    if (!Number.isFinite(n) || n <= 0 || n > 10000000) return res.status(400).json({ error: `Enter a valid price for ${key}.` });
+    set[`planPrices.${planKey(kind, code)}`] = n;
+  }
+
+  // Warn (don't refuse) when a price is below what the supplier charges now: it won't be used until it is above cost.
+  const below = [];
+  const lists = {};
+  for (const key of Object.keys(set)) {
+    const [, kind, code] = key.match(/^planPrices\.(\w+):(.+)$/);
+    if (!lists[kind]) {
+      lists[kind] = kind === 'data' ? (await Promise.all(NETWORKS.map((n) => provider.getVariations('data', n)))).flat()
+        : kind === 'cable' ? (await Promise.all(CABLES.map((c) => provider.getVariations('cable', c)))).flat()
+          : await provider.getVariations('exam');
+    }
+    const plan = lists[kind].find((p) => String(p.variation_code) === code);
+    if (plan && set[key] < Number(plan.amount)) below.push(`${plan.name} (supplier charges ${money(plan.amount)})`);
+  }
+
+  await getOrCreatePricing();
+  const update = {};
+  if (Object.keys(set).length) update.$set = set;
+  if (Object.keys(unset).length) update.$unset = unset;
+  if (Object.keys(update).length) await Pricing.updateOne({ _id: 'singleton' }, update);
+  logEvent({ category: 'admin', action: 'pricing.plans', message: `Plan prices changed: ${Object.keys(set).length} set, ${Object.keys(unset).length} cleared`, actor: actorOf(req), meta: { set, cleared: Object.keys(unset) } });
+  res.json({
+    message: `Saved ${entries.length} price${entries.length === 1 ? '' : 's'}.`,
+    warning: below.length ? `These prices are below what the supplier charges, so customers will see your markup price until you raise them: ${below.slice(0, 5).join('; ')}${below.length > 5 ? ` and ${below.length - 5} more` : ''}.` : null
   });
 });
 

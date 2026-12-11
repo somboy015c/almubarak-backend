@@ -1,5 +1,5 @@
 const express = require('express');
-const { getOrCreatePricing } = require('../models/Pricing');
+const { getOrCreatePricing, planPrice } = require('../models/Pricing');
 const { getSettings, isServiceOn, SERVICES, paymentMethods } = require('../models/Settings');
 const { requireAuth } = require('../middleware/auth');
 const { requireService } = require('../middleware/services');
@@ -51,7 +51,7 @@ router.get('/data/plans/:network', requireAuth, async (req, res) => {
   const [plans, pricing] = await Promise.all([provider.getVariations('data', network), getOrCreatePricing()]);
   const visible = plans
     .filter((p) => !s.disabledPlans.includes(`data:${p.variation_code}`) && !s.disabledCategories.includes(`${network}|${p.category}`))
-    .map((p) => ({ ...p, price: applyMarkup(p.amount, pricing.data.markupPercent) }));
+    .map((p) => ({ ...p, price: planPrice(pricing, 'data', p).price }));
 
   const counts = {};
   visible.forEach((p) => { counts[p.category] = (counts[p.category] || 0) + 1; });
@@ -69,7 +69,7 @@ router.get('/cable/plans/:provider', requireAuth, async (req, res) => {
   res.json({
     plans: plans
       .filter((p) => !s.disabledPlans.includes(`cable:${p.variation_code}`))
-      .map((p) => ({ ...p, price: applyMarkup(p.amount, pricing.cable.markupPercent) }))
+      .map((p) => ({ ...p, price: planPrice(pricing, 'cable', p).price }))
   });
 });
 
@@ -80,7 +80,7 @@ router.get('/exam/plans', requireAuth, async (req, res) => {
   res.json({
     plans: plans
       .filter((p) => !s.disabledPlans.includes(`exam:${p.variation_code}`))
-      .map((p) => ({ ...p, price: round2(p.amount + pricing.exam.flatFee) }))
+      .map((p) => ({ ...p, price: planPrice(pricing, 'exam', p).price }))
   });
 });
 
@@ -187,7 +187,7 @@ router.post('/data', requireAuth, requireService('data'), async (req, res) => {
   const pricing = await getOrCreatePricing();
   await dispatch(req, res, {
     kind: 'data',
-    price: applyMarkup(plan.amount, pricing.data.markupPercent),
+    price: planPrice(pricing, 'data', plan).price,
     description: `${network.toUpperCase()} ${plan.category} ${plan.name} to ${phone}`,
     payload: { network, phone, variation_code: plan.variation_code, planName: plan.name, category: plan.category }
   });
@@ -238,7 +238,7 @@ router.post('/cable', requireAuth, requireService('cable'), async (req, res) => 
   const pricing = await getOrCreatePricing();
   await dispatch(req, res, {
     kind: 'cable',
-    price: applyMarkup(plan.amount, pricing.cable.markupPercent),
+    price: planPrice(pricing, 'cable', plan).price,
     description: `${cable.toUpperCase()} ${plan.name} - card ${smartcardNumber}`,
     payload: { provider: cable, smartcardNumber, variation_code: plan.variation_code, phone, planName: plan.name, planAmount: plan.amount, customerName: req.body.customerName || null }
   });
@@ -264,7 +264,7 @@ router.post('/exam', requireAuth, requireService('exam'), async (req, res) => {
   const pricing = await getOrCreatePricing();
   await dispatch(req, res, {
     kind: 'exam',
-    price: round2((plan.amount + pricing.exam.flatFee) * quantity),
+    price: round2(planPrice(pricing, 'exam', plan).price * quantity),
     description: `${plan.name} x${quantity}`,
     payload: { variation_code: plan.variation_code, phone, quantity, planName: plan.name, planAmount: plan.amount }
   });
