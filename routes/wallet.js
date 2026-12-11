@@ -179,6 +179,29 @@ router.get('/fund/manual', requireAuth, async (req, res) => {
   res.json({ notices: list.map(noticeOut) });
 });
 
+// The refresh button on the wallet card: rechecks this customer's online payments that are
+// still pending (last 2 days) with the gateway, then returns the up-to-date balance.
+const lastRefresh = new Map(); // userId -> time, so the button can't be used to hammer the gateways
+router.post('/refresh', requireAuth, async (req, res) => {
+  const now = Date.now();
+  let credited = 0;
+  let pending = 0;
+  if (now - (lastRefresh.get(req.user.id) || 0) > 10 * 1000) {
+    lastRefresh.set(req.user.id, now);
+    const since = new Date(now - 48 * 60 * 60 * 1000);
+    const list = await Funding.find({ userId: req.user.id, status: 'pending', gateway: { $in: ['asbify', 'flutterwave'] }, createdAt: { $gte: since } }).sort({ createdAt: -1 }).limit(10);
+    for (const f of list) {
+      const r = await settleFunding(f.reference).catch(() => ({ state: 'pending' }));
+      if (r.state === 'success') credited += 1;
+      else if (r.state === 'pending') pending += 1;
+    }
+  } else {
+    pending = await Funding.countDocuments({ userId: req.user.id, status: 'pending', gateway: { $in: ['asbify', 'flutterwave'] }, createdAt: { $gte: new Date(now - 48 * 60 * 60 * 1000) } });
+  }
+  const user = await User.findOne({ id: req.user.id });
+  res.json({ user: publicUser(user), credited, pending });
+});
+
 router.get('/balance', requireAuth, (req, res) => {
   res.json({ walletBalance: req.user.walletBalance });
 });

@@ -17,6 +17,7 @@ const webhookRoutes = require('./routes/webhooks');
 const publicRoutes = require('./routes/public');
 const notificationRoutes = require('./routes/notifications');
 const { settleAllPending } = require('./services/settle');
+const { settlePendingFundings } = require('./services/funding');
 const { requireService } = require('./middleware/services');
 const provider = require('./services/arrifqubundle');
 const { alertAdmin, money } = require('./services/notify');
@@ -92,6 +93,8 @@ connectDB()
     });
     // The provider has no webhook, so check slow orders every 2 minutes.
     setInterval(() => settleAllPending().catch((e) => console.error('Settle sweep failed:', e.message)), 2 * 60 * 1000);
+    // Wallet payments whose confirmation was missed are rechecked with the gateway every 2 minutes.
+    setInterval(() => settlePendingFundings().catch((e) => console.error('Payment sweep failed:', e.message)), 2 * 60 * 1000);
 
     // Email the admins when the provider wallet runs low (checked every 20 minutes, emailed at most every 6 hours).
     if (process.env.PROVIDER_MODE === 'live') {

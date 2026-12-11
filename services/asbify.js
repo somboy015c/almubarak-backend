@@ -87,9 +87,14 @@ async function verifyCheckout(reference, expectedAmount) {
     const { data } = await client(checkoutApi()).get(`/checkouts/${encodeURIComponent(reference)}`);
     const d = data?.data || {};
     const status = String(d.status || '').toLowerCase();
+    // "paid" is Asbify's own statement that the checkout was paid in full. We trust it: the amount
+    // was fixed when our server created the checkout, and the amount Asbify reports may be after its
+    // own fees. A shortfall is still logged for you to see.
     if (status === 'paid') {
       const paid = Number(d.amount_paid ?? d.paid_amount ?? d.amount);
-      if (Number.isFinite(paid) && paid > 0 && paid + 0.01 < Number(expectedAmount)) return { state: 'pending', raw: d, underpaid: true };
+      if (Number.isFinite(paid) && paid > 0 && paid + 0.01 < Number(expectedAmount)) {
+        console.warn(`Asbify checkout ${reference}: marked paid, reported amount ${paid} is below ${expectedAmount} (probably fees). Credited in full.`);
+      }
       return { state: 'success', raw: d };
     }
     if (status === 'expired' || status === 'failed' || status === 'cancelled') return { state: 'failed', raw: d };

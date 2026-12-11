@@ -139,15 +139,24 @@ async function creditReservedDeposit(data) {
   const credit = round2(amount - charge);
   const payer = [data.payer?.first_name, data.payer?.last_name].map((x) => String(x || '').trim()).filter(Boolean).join(' ');
 
-  const reference = `ASBR-${txRef}`;
+  // One record per Asbify transaction: a repeated notice for the same transfer is a no-op.
+  // Asbify's docs say data.reference is unique per transfer. In case it is ever reused,
+  // a notice whose Asbify ref, amount or time differs from the stored one is treated as a new transfer.
+  const asbRef = String(data.aspfiy_ref || data.asbify_ref || '').trim();
+  const at = String(data.created_at || '').trim();
+  const meta = { bank: account.bank, accountNumber: account.accountNumber, payer, payerAccount: data.payer?.account_number || '', fee: charge, asbifyRef: asbRef, txRef, createdAt: at };
+  let reference = `ASBR-${txRef}`;
+  const existing = await Funding.findOne({ reference });
+  if (existing) {
+    const em = existing.meta || {};
+    const sameTransfer = Number(existing.amount) === amount && (!asbRef || !em.asbifyRef || em.asbifyRef === asbRef) && (!at || !em.createdAt || em.createdAt === at);
+    if (sameTransfer) return { state: 'duplicate', reference };
+    reference = `ASBR-${txRef}-${(asbRef || at || String(amount)).replace(/[^\w-]/g, '').slice(0, 40)}`;
+  }
   try {
-    // The unique reference makes a repeated webhook a no-op.
-    await Funding.create({
-      id: uuidv4(), userId: user.id, reference, amount, amountCredited: credit, status: 'success', gateway: 'reserved',
-      meta: { bank: account.bank, accountNumber: account.accountNumber, payer, payerAccount: data.payer?.account_number || '', fee: charge, asbifyRef: data.aspfiy_ref || data.asbify_ref || '' }
-    });
+    await Funding.create({ id: uuidv4(), userId: user.id, reference, amount, amountCredited: credit, status: 'success', gateway: 'reserved', meta });
   } catch (err) {
-    if (err.code === 11000) return { state: 'duplicate' };
+    if (err.code === 11000) return { state: 'duplicate', reference };
     throw err;
   }
 
@@ -164,7 +173,28 @@ async function creditReservedDeposit(data) {
   });
   logEvent({ category: 'payment', action: 'reserved.deposit', message: `₦${amount} received in ${account.bankName} ${account.accountNumber}; credited ₦${credit}`, user: { id: user.id, email: user.email }, meta: { reference, payer } });
   if (credited) notifyPayment(credited, { state: 'success', amount: credit, reference, balance: credited.walletBalance });
-  return { state: 'credited', credit };
+  return { state: 'credited', credit, reference, email: user.email };
 }
 
-module.exports = { settleFunding, creditReservedDeposit };
+// Rechecks online payments that are still pending, in case the customer closed the payment
+// screen and the gateway's notice was missed (for example while the server was asleep).
+// Runs every 2 minutes from server.js. Only the last 2 days, oldest first, a few at a time.
+let sweeping = false;
+async function settlePendingFundings() {
+  if (sweeping) return;
+  sweeping = true;
+  try {
+    const since = new Date(Date.now() - 48 * 60 * 60 * 1000);
+    const list = await Funding.find({ status: 'pending', gateway: { $in: ['asbify', 'flutterwave'] }, createdAt: { $gte: since } }).sort({ createdAt: 1 }).limit(25);
+    for (const f of list) {
+      // Give the customer's own payment screen the first minute.
+      if (Date.now() - new Date(f.createdAt).getTime() < 60 * 1000) continue;
+      const r = await settleFunding(f.reference).catch((e) => ({ state: 'error', error: e.message }));
+      if (r.state === 'success') logEvent({ category: 'payment', action: 'payment.recovered', message: `Pending payment ${f.reference} confirmed by the background check and credited`, user: { id: f.userId }, meta: { amount: f.amount, gateway: f.gateway } });
+    }
+  } finally {
+    sweeping = false;
+  }
+}
+
+module.exports = { settleFunding, creditReservedDeposit, settlePendingFundings };
